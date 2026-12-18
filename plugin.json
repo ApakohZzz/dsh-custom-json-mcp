@@ -1,0 +1,12 @@
+{
+  "id": "dsh-custom-json-mcp",
+  "packageName": "dsh-custom-json-mcp",
+  "title": "连接器（自定义 MCP）",
+  "description": "连接器：在左侧栏管理 MCP 服务器，粘贴标准 MCP JSON 即可随时添加、停用、重连或删除，并为 HTTP 服务器完成 OAuth 授权。",
+  "version": "1.0.8",
+  "author": "AIPluginHub",
+  "homepage": "https://modelcontextprotocol.io/",
+  "category": "developer-tools",
+  "keywords": ["MCP", "mcpServers", "连接器", "Connectors", "OAuth", "Claude Desktop", "Cursor", "VS Code"],
+  "source": { "kind": "bundled", "path": "./DSHPlugins/dsh-custom-json-mcp" }
+}

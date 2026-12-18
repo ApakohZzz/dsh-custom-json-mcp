@@ -1,13 +1,13 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { checkMarkdown, decodePng, packagedFiles } from '../tools/lib.mjs';
@@ -17,13 +17,16 @@ const devRequire = createRequire(new URL('../dev/package.json', import.meta.url)
 const devImport = name => import(pathToFileURL(devRequire.resolve(name)).href);
 const { Context, Service } = await devImport('@deepseek-ai/cordis');
 const { Loader } = await devImport('@deepseek-ai/cordis-plugin-loader');
-const { entryListSchema } = await devImport('@deepseek-ai/cordis-plugin-include');
+const { applyEntryPatches, entryListSchema } = await devImport('@deepseek-ai/cordis-plugin-include');
 const Bridge = await devImport('@deepseek-ai/dsh-mcp-client');
 const { default: ToolRuntime } = await devImport('@deepseek-ai/dsh-tools');
+const ToolRegistryNative = await devImport('@deepseek-ai/dsh-tool-registry-native');
+const Scope = await devImport('@deepseek-ai/dsh-scope');
 const { default: SystemPrompt } = await devImport('@deepseek-ai/dsh-system-prompt');
 const { default: SettingsForms } = await devImport('@deepseek-ai/dsh-settings');
 const { readPluginMeta } = await devImport('@deepseek-ai/dsh-app-boot');
 const { load } = await devImport('js-yaml');
+
 const id = 'dsh-custom-json-mcp';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const base = new URL('../', import.meta.url);
@@ -38,6 +41,19 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 const plugin = await import(pathToFileURL(`${dir}/index.js`));
 const servers = await import(pathToFileURL(`${dir}/servers.js`));
 const oauth = await import(pathToFileURL(`${dir}/oauth.js`));
+test('connection status handles report waiting, switching and closed states without leaking secrets or stale tools', () => {
+  const view = state => plugin.Manager.prototype.customStatus({
+    state: 'connected', secrets: ['fixture-only'], name: 'example',
+    status: { current: () => ({ state, lastError: 'private: fixture-only' }) },
+  }, ['mcp__example__stale']);
+  for (const [state, reason] of [['waiting-credentials', 'missing'], ['waiting-authorization', 'unauthorized']]) {
+    assert.deepEqual(view(state), { state: 'failed', reason, error: 'private: ***', tools: 0 });
+  }
+  assert.deepEqual(view('connecting'), { state: 'connecting', tools: 0 });
+  assert.equal(view('reconnecting').state, 'reconnecting');
+  assert.deepEqual(view('closed'), { state: 'failed', reason: 'bridge', tools: 0 });
+});
+
 const patch = load(read('cordis.patch.yml').toString(), { schema: entryListSchema });
 const entry = patch[0].insert[0];
 
@@ -92,10 +108,13 @@ async function harness(t, options = {}) {
   const saved = new Map();
   const routes = new Map();
   let rows = [structuredClone(entry), ...(options.rows ?? [])];
+  // The 0.3 prompt service registers its section projection; these tests never persist sessions.
+  ctx.provide('sessionProjections', { register: async () => ({}) });
   class TestLoader extends Loader {
     async import(name) {
       if (name === id) return plugin;
       if (name === '@deepseek-ai/dsh-mcp-client') return Bridge;
+      if (name === '@deepseek-ai/dsh-scope') return Scope;
       if (options.modules?.[name]) return options.modules[name];
       throw new Error(`unexpected import ${name}`);
     }
@@ -117,6 +136,7 @@ async function harness(t, options = {}) {
   });
   await ctx.plugin(SystemPrompt).await();
   await ctx.plugin(ToolRuntime).await();
+  await ctx.plugin(ToolRegistryNative).await();
   await ctx.plugin(TestLoader).await();
   await ctx.plugin(SettingsForms).await();
   await ctx.loader.root.update(structuredClone(rows));
@@ -131,12 +151,14 @@ async function harness(t, options = {}) {
   const state = async () => (await call(plugin.STATE_PATH, { method: 'GET' })).json();
   const action = async body => (await call(plugin.ACTION_PATH, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
   const server = async name => (await state()).custom.find(item => item.name === name);
-  const tools = () => ctx.tools.schemas().map(schema => schema.name).sort();
+  // 0.3 registries expose `getAll`; the 0.2 host only had `schemas`.
+  const listTools = scope => (typeof ctx.tools.getAll === 'function' ? ctx.tools.getAll(scope) : ctx.tools.schemas(scope));
+  const tools = () => listTools().map(schema => schema.name).sort();
   const setRows = async next => { rows = next; await ctx.loader.root.update(structuredClone(rows)); await ctx.loader.await(); };
-  return { ctx, saved, routes, state, action, server, tools, call, setRows, get rows() { return rows; } };
+  return { ctx, saved, routes, state, action, server, tools, listTools, call, setRows, get rows() { return rows; } };
 }
 
-function mcpHttpServer(handler = () => {}) {
+function mcpHttpServer(handler = () => {}, toolNames = ['lookup']) {
   const requests = [];
   const http = createServer(async (req, res) => {
     let text = '';
@@ -148,7 +170,7 @@ function mcpHttpServer(handler = () => {}) {
     if (body.id === undefined) { res.writeHead(202).end(); return; }
     const results = {
       initialize: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'cjm-http-fixture', version: '1.0.0' } },
-      'tools/list': { tools: [{ name: 'lookup', description: 'Fixture lookup', inputSchema: { type: 'object', properties: {}, additionalProperties: false } }] },
+      'tools/list': { tools: toolNames.map(name => ({ name, description: `Fixture ${name}`, inputSchema: { type: 'object', properties: {}, additionalProperties: false } })) },
       'tools/call': { content: [{ type: 'text', text: `http ${req.url}` }] },
     };
     const result = results[body.method];
@@ -166,20 +188,31 @@ async function listen(t, http) {
 
 const stdioDocument = (name, toolNames, extra = {}) => JSON.stringify({ mcpServers: { [name]: { command: process.execPath, args: [fixture, ...toolNames], ...extra } } });
 
-test('a linked copy imports on its own: every bare Host import is a declared, installed dependency', { timeout: 60000 }, t => {
+test('the staged local copy imports on its own: every bare Host import is a declared, installed dependency', { timeout: 60000 }, t => {
   // DSH links a local directory without installing its dependencies, and Node resolves the plugin's bare imports
-  // from the copy's real path. Copy the package outside every node_modules tree with only its runtime dependencies.
-  const target = mkdtempSync(join(tmpdir(), 'cjm-linked-'));
-  t.after(() => rmSync(target, { recursive: true, force: true }));
-  for (const file of packagedFiles(root)) cpSync(join(root, file), join(target, file), { recursive: true });
-  const pending = Object.keys(json('package.json').dependencies ?? {}), copied = new Set();
-  while (pending.length) {
-    const name = pending.pop();
-    if (copied.has(name)) continue;
-    copied.add(name);
-    cpSync(join(devModules, name), join(target, 'node_modules', name), { recursive: true, dereference: true });
-    pending.push(...Object.keys(JSON.parse(readFileSync(join(devModules, name, 'package.json'), 'utf8')).dependencies ?? {}));
+  // from the copy's real path. Stage the npm payload outside every node_modules tree, install the declared
+  // runtime dependencies beside it from the pinned dev copies, and import it with no NODE_PATH.
+  const repo = mkdtempSync(join(tmpdir(), 'cjm-stage-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const target = join(repo, id);
+  mkdirSync(target);
+  for (const file of packagedFiles()) {
+    mkdirSync(dirname(join(target, file)), { recursive: true });
+    cpSync(new URL(file, base), join(target, file));
   }
+  // Offline installer: copy the pinned packages `npm ci --prefix dev` installed, following their own dependencies.
+  const modules = devModules;
+  const install = cwd => {
+    const pending = Object.keys(JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')).dependencies ?? {}), copied = new Set();
+    while (pending.length) {
+      const name = pending.pop();
+      if (copied.has(name)) continue;
+      copied.add(name);
+      cpSync(join(modules, name), join(cwd, 'node_modules', name), { recursive: true, dereference: true });
+      pending.push(...Object.keys(JSON.parse(readFileSync(join(modules, name, 'package.json'), 'utf8')).dependencies ?? {}));
+    }
+  };
+  install(target);
   const bare = new Set();
   for (const file of ['index.js', 'servers.js', 'oauth.js']) {
     for (const [, specifier] of read(`lib/${file}`).toString().matchAll(/^import [^;]*? from '([^'.][^']*)';/gm)) if (!specifier.startsWith('node:')) bare.add(specifier);
@@ -190,12 +223,12 @@ test('a linked copy imports on its own: every bare Host import is a declared, in
     { cwd: tmpdir(), env: { ...process.env, NODE_PATH: '' }, encoding: 'utf8' });
   assert.equal(probe.status, 0, probe.stderr);
   assert.equal(probe.stdout.trim(), `${id} function function`);
+  assert.equal(existsSync(join(target, 'package-lock.json')), false);
 });
-
-test('identity, bilingual metadata, documentation and npm payload agree', () => {
-  const pkg = json('package.json');
-  assert.equal(pkg.name, id);
-  assert.match(pkg.repository.url, /github\.com\/ApakohZzz\/dsh-custom-json-mcp/);
+test('identity, bilingual metadata, provenance and npm payload agree', () => {
+  const pkg = json('package.json'), manifest = json('plugin.json');
+  assert.deepEqual([manifest.id, manifest.packageName, pkg.name], [id, id, id]);
+  assert.equal(manifest.version, pkg.version);
   const meta = readPluginMeta(id, new URL('package.json', base).href);
   assert.equal(meta.error, undefined, meta.error);
   assert.deepEqual(meta.title, { en: 'Connectors (Custom MCP)', zh: '连接器（自定义 MCP）' });
@@ -206,9 +239,13 @@ test('identity, bilingual metadata, documentation and npm payload agree', () => 
   const packed = spawnSync(command, args, { cwd: root, encoding: 'utf8', windowsHide: true });
   assert.equal(packed.status, 0, packed.stderr);
   const files = JSON.parse(packed.stdout)[0].files.map(file => file.path).sort();
-  assert.deepEqual(files, packagedFiles(root));
-  assert.ok(!files.some(file => /^(test|tools|dev|pictures|\.github)\//.test(file)), 'development files and screenshots stay out of the package');
-  for (const file of ['README.md', 'README.en.md']) assert.deepEqual(checkMarkdown(file, root).errors, []);
+  assert.deepEqual(files, packagedFiles());
+  for (const language of ['zh', 'en']) {
+    const { detail } = json(`locale/${language}.json`).meta;
+    assert.equal(detail, `docs/detail.${language}.md`);
+    assert.ok(files.includes(detail), detail);
+  }
+  for (const file of ['README.md', 'README.en.md', 'docs/detail.zh.md', 'docs/detail.en.md']) assert.deepEqual(checkMarkdown(file, root).errors, [], file);
 });
 
 test('icon derives from the original Boxicons glyph and meets the market icon rules', () => {
@@ -302,8 +339,8 @@ test('the page adds stdio servers, stores secrets by reference, toggles, reconne
   const connected = await eventually(async () => { const row = await h.server('alpha'); return row?.state === 'connected' && row; }, 'alpha must connect');
   assert.equal(connected.tools, 2);
   assert.deepEqual(h.tools(), ['mcp__alpha__echo', 'mcp__alpha__ping']);
-  const result = await h.ctx.tools.execute({ name: 'mcp__alpha__ping', callId: 'c1', arguments: {}, signal: new AbortController().signal });
-  assert.match(JSON.stringify(result), /stdio ping/);
+  const batch = await h.ctx.tools.execute({ calls: [{ id: 'c1', name: 'mcp__alpha__ping', arguments: '{}' }], signal: new AbortController().signal });
+  assert.match(JSON.stringify(batch.results), /stdio ping/);
   assert.doesNotMatch(JSON.stringify(await h.state()), new RegExp(secret));
 
   assert.equal((await h.action({ action: 'save', text: stdioDocument('alpha', ['x']) })).error.code, 'invalid', 'duplicate names are rejected');
@@ -396,6 +433,77 @@ test('HTTP servers connect with headers, report authentication failures and list
   assert.doesNotMatch(JSON.stringify(await h.state()), /header-token/);
 });
 
+test('plugin token headers and preset-local tool counts use each connection\'s own scope', { timeout: 30000 }, async t => {
+  let accepted = true;
+  const handler = (req, res) => {
+    assert.equal(req.headers.authorization, undefined, 'DD uses its own token header, never an extra OAuth Bearer');
+    if (!accepted || req.headers['x-dd-mcp-token'] !== 'fixture-dd-token') {
+      res.writeHead(401).end();
+      return true;
+    }
+  };
+  const first = mcpHttpServer(handler), second = mcpHttpServer(handler, ['lookup', 'query']);
+  const firstUrl = await listen(t, first.http), secondUrl = await listen(t, second.http);
+  const scopes = new Map(), modules = {};
+  for (const [id, url] of [['scope-a', firstUrl], ['scope-b', secondUrl]]) {
+    modules[id] = {
+      name: id,
+      inject: ['tools'],
+      async apply(ctx) {
+        const scope = Scope.createScope(ctx, {});
+        scopes.set(id, scope);
+        ctx.effect(() => () => scope.dispose());
+        await scope.ctx.plugin(Bridge, {
+          serverName: 'dd-mcp-singapore', transport: 'streamable-http', url,
+          headers: { 'X-DD-MCP-TOKEN': 'fixture-dd-token' },
+        }).await();
+      },
+    };
+  }
+  const h = await harness(t, { modules, rows: Object.keys(modules).map(id => ({ id, name: id })) });
+  assert.deepEqual(h.tools(), [], 'preset tools stay out of the global registry view');
+  for (const [id, count] of [['scope-a', 1], ['scope-b', 2]]) {
+    assert.equal(h.listTools(Scope.scopeOf(scopes.get(id).ctx)).length, count);
+  }
+  const view = await h.state();
+  assert.deepEqual(view.plugins.map(row => [row.entry, row.state, row.tools, row.oauth.eligible]),
+    [['scope-a', 'connected', 1, false], ['scope-b', 'connected', 2, false]], 'same-named connections count only their own scope');
+  const { testing } = client();
+  for (const server of view.plugins) {
+    const tree = render(fakeReact.createElement(testing.PluginRow, { t: testing.translatorFrom(undefined), server, busy: false, run: () => {} }));
+    assert.equal(findAll(tree, node => node.type === 'button').length, 0, 'token-authenticated plugin rows have no OAuth button');
+  }
+  const requestsBefore = first.requests.length + second.requests.length;
+  const denied = await h.action({ action: 'oauthStart', kind: 'plugin', name: 'dd-mcp-singapore' });
+  assert.equal(denied.error.code, 'oauthCredentials');
+  assert.equal(first.requests.length + second.requests.length, requestsBefore, 'manual OAuth actions do not contact token-authenticated servers');
+
+  await h.action({ action: 'save', text: JSON.stringify({ mcpServers: {
+    'custom-dd': { url: firstUrl, headers: { 'x-dd-mcp-token': 'fixture-dd-token' } },
+  } }) });
+  const custom = await eventually(async () => { const row = await h.server('custom-dd'); return row?.state === 'connected' && row; });
+  assert.deepEqual([custom.tools, custom.oauth.eligible], [1, false]);
+  accepted = false;
+  await h.action({ action: 'reconnect', name: 'custom-dd' });
+  const failed = await eventually(async () => { const row = await h.server('custom-dd'); return row?.state === 'failed' && row; });
+  assert.deepEqual([failed.reason, failed.oauth.eligible], ['unauthorized', false], 'an expired custom token is not an OAuth request');
+  assert.equal((await h.action({ action: 'oauthStart', kind: 'custom', name: 'custom-dd' })).error.code, 'oauthCredentials');
+  assert.doesNotMatch(JSON.stringify(await h.state()), /fixture-dd-token/);
+
+  await h.setRows(h.rows.filter(row => row.id !== 'scope-a'));
+  assert.deepEqual((await h.state()).plugins.map(row => [row.entry, row.tools]), [['scope-b', 2]], 'disposing one scope leaves the other connection intact');
+});
+
+test('credential headers exclude OAuth without treating ordinary HTTP headers as credentials', () => {
+  for (const header of ['Authorization', 'authorization', 'X-DD-MCP-TOKEN', 'x-api-key', 'X-Auth-Token', 'Cookie']) {
+    assert.equal(servers.hasCredentialHeaders({ [header]: 'fixture-credential' }), true, header);
+  }
+  assert.equal(servers.hasCredentialHeaders({ Accept: 'application/json', 'X-Client-Version': '1' }), false);
+  assert.equal(servers.hasCredentialHeaders({ Authorization: 'Bearer granted' }, 'Bearer granted'), false);
+  assert.equal(servers.hasCredentialHeaders({ Authorization: 'Bearer changed' }, 'Bearer granted'), true);
+  assert.equal(servers.hasCredentialHeaders({ Authorization: 'Bearer granted', 'X-DD-MCP-TOKEN': 'fixture-token' }, 'Bearer granted'), true);
+});
+
 test('OAuth: discovery, dynamic registration, PKCE callback, refresh, plugin-server injection and revoke', { timeout: 60000 }, async t => {
   const issued = new Set();
   let codes = 0, registrations = 0, refreshes = 0, lastRefresh;
@@ -441,6 +549,10 @@ test('OAuth: discovery, dynamic registration, PKCE callback, refresh, plugin-ser
       return json200(res, { access_token: token, token_type: 'Bearer', expires_in: 3600, refresh_token: `refresh-${token}` });
     }
     if (url.pathname === '/mcp' || url.pathname === '/plugin') {
+      if (req.headers['x-dd-mcp-token'] === 'fixture-owned-token') {
+        assert.equal(req.headers.authorization, undefined, 'existing OAuth grants must not be injected alongside owned credentials');
+        return false;
+      }
       const auth = req.headers.authorization?.replace(/^Bearer /, '');
       if (!auth || !issued.has(auth)) {
         res.writeHead(401, { 'www-authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${url.pathname}"` }).end();
@@ -486,7 +598,10 @@ test('OAuth: discovery, dynamic registration, PKCE callback, refresh, plugin-ser
 
   // An expired grant refreshes before reconnecting.
   await h.ctx.credentials.modifyRecord(key, record => ({ ...record, payload: { ...record.payload, expiresAt: Date.now() - 1000 } }));
-  await eventually(async () => refreshes === 1 && (await h.server('secured')).state === 'connected', 'expired grant must refresh');
+  // The old connection can still report connected while the refresh request
+  // has started. Wait for the replacement grant to be persisted as well.
+  await eventually(async () => refreshes === 1 && (await h.server('secured')).state === 'connected'
+    && h.ctx.credentials.records.get(key).payload.accessToken === 'refreshed-1', 'expired grant must refresh');
   assert.equal(lastRefresh, 'refresh-access-1');
   assert.equal(h.ctx.credentials.records.get(key).payload.accessToken, 'refreshed-1');
 
@@ -503,6 +618,31 @@ test('OAuth: discovery, dynamic registration, PKCE callback, refresh, plugin-ser
   assert.ok(h.tools().includes('mcp__pluginoauth__lookup'));
   assert.equal(h.rows.find(row => row.id === 'needs-oauth').config.headers, undefined, 'the plugin row is never edited');
   assert.equal(h.ctx.loader.resolve('needs-oauth').options.config.headers, undefined, 'the Loader entry keeps its original config');
+
+  // A Loader write-back runs the `internal/update` waterfall. Its signature differs between
+  // cordis 4.0 `(config, noSave, next)` and 4.1 `(config, next)`, so it must never throw and
+  // must keep the injected grant out of the persisted entry.
+  const pluginEntry = h.ctx.loader.resolve('needs-oauth');
+  await pluginEntry.fiber.update(structuredClone(pluginEntry.options.config));
+  assert.equal(h.ctx.loader.resolve('needs-oauth').options.config.headers, undefined, 'a write-back never persists the injected grant');
+  await eventually(async () => (await h.state()).plugins.find(row => row.name === 'pluginoauth' && row.state === 'connected'), 'the bridge reconnects after a config write-back');
+
+  // Switching to plugin-owned credentials suppresses an existing grant; removing them restores OAuth.
+  const tokenHeaders = { 'X-DD-MCP-TOKEN': 'fixture-owned-token' };
+  await h.setRows(h.rows.map(row => row.id === foreign.id ? { ...row, config: { ...row.config, headers: tokenHeaders } } : row));
+  const owned = await eventually(async () => (await h.state()).plugins.find(row => row.name === 'pluginoauth' && row.state === 'connected'));
+  assert.equal(owned.oauth.eligible, false);
+  assert.deepEqual(h.ctx.loader.resolve(foreign.id).fiber.config.headers, tokenHeaders);
+  await h.setRows(h.rows.map(row => row.id === foreign.id ? structuredClone(foreign) : row));
+  await eventually(async () => (await h.state()).plugins.find(row => row.name === 'pluginoauth' && row.oauth.authorized && row.state === 'connected'));
+
+  const updateCustom = headers => h.action({ action: 'save', mode: 'edit', target: 'secured',
+    text: JSON.stringify({ mcpServers: { secured: { url: `${origin}/mcp`, ...(headers ? { headers } : {}) } } }) });
+  assert.equal((await updateCustom(tokenHeaders)).ok, true);
+  const ownedCustom = await eventually(async () => { const row = await h.server('secured'); return row?.state === 'connected' && row; });
+  assert.equal(ownedCustom.oauth.eligible, false);
+  assert.equal((await updateCustom()).ok, true);
+  await eventually(async () => { const row = await h.server('secured'); return row?.state === 'connected' && row.oauth.authorized; });
 
   assert.deepEqual(await h.action({ action: 'oauthRevoke', kind: 'plugin', name: 'pluginoauth' }), { ok: true });
   await eventually(async () => (await h.state()).plugins.find(row => row.name === 'pluginoauth')?.state === 'failed', 'revoking restores the original unauthenticated behaviour');
@@ -555,7 +695,7 @@ test('browser half registers the sidebar entry and main page through real Cordis
   const factory = client();
   await ctx.plugin(factory).await();
   assert.deepEqual(registrations.map(item => [item.options.name, item.options.id ?? item.options.key]), [['sidebar.panellist', id], ['main', id]]);
-  assert.equal(registrations[0].options.label(), '连接器', 'unknown host keys fall back to the bundled dictionary');
+  assert.equal(registrations[0].options.label(), '自定义 MCP', 'unknown host keys fall back to the bundled dictionary');
   const icon = render(fakeReact.createElement(registrations[0].component, { size: 16, active: false }));
   assert.deepEqual([icon[0].type, icon[0].props.width, icon[0].props.fill], ['svg', 16, 'currentColor']);
   const { zh, en } = dictionaries[0][1];
@@ -565,6 +705,28 @@ test('browser half registers the sidebar entry and main page through real Cordis
   assert.match(source, /\.cjm-dot\[data-state=error\]\{[^}]*animation:cjm-blink/, 'failed servers show a blinking red dot');
   assert.match(source, /prefers-reduced-motion:reduce\)\{\.cjm-dot/, 'the blink respects reduced motion');
   assert.doesNotMatch(source, /require\('@deepseek-ai\//, 'host packages are never loaded as modules');
+});
+
+test('both server groups show OAuth only when needed and retain authorization controls', () => {
+  const { testing } = client(), t = testing.translatorFrom(undefined);
+  const cases = [
+    [{}, []],
+    [{ state: 'failed', reason: 'network' }, []],
+    [{ state: 'failed', reason: 'unauthorized' }, ['OAuth 授权']],
+    [{ oauthConfigured: true }, ['OAuth 授权']],
+    [{ oauth: { authorized: true } }, ['重新授权', '撤销授权']],
+    [{ oauth: { pending: true } }, ['取消']],
+    [{ oauth: { error: 'failed', code: 'discovery' } }, ['重新授权']],
+    [{ state: 'failed', reason: 'unauthorized', oauth: { eligible: false } }, []],
+  ];
+  for (const component of [testing.CustomRow, testing.PluginRow]) for (const [override, expected] of cases) {
+    const server = { name: 'http', transport: 'streamable-http', state: 'connected', tools: 3, ...override,
+      oauth: { eligible: true, ...override.oauth } };
+    const tree = render(fakeReact.createElement(component, { t, server, writable: true, busy: false, run: () => {} }));
+    const controls = findAll(tree, node => node.props.className === 'cjm-oauth');
+    assert.deepEqual(findAll(controls, node => node.type === 'button').map(node => textOf([node])), expected,
+      `${component.name}: ${JSON.stringify(override)}`);
+  }
 });
 
 test('connectors page shows the two groups, row status, failure callout and plugin OAuth only', () => {

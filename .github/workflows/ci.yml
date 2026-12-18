@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
       - name: Install pinned development dependencies
         run: npm ci --prefix dev --ignore-scripts
       - name: Check the icon against its Boxicons source

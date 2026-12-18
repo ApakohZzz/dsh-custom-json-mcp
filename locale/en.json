@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Connectors (Custom MCP)",
-    "description": "Paste standard MCP JSON in the Connectors sidebar page to add, disable, reconnect or delete MCP servers at any time, see connection status and tool counts, and authorize HTTP servers with OAuth."
+    "description": "Paste standard MCP JSON in the Custom MCP sidebar page to add, disable, reconnect or delete MCP servers at any time, see connection status and tool counts, and authorize HTTP servers with OAuth.",
+    "detail": "docs/detail.en.md"
   }
 }
